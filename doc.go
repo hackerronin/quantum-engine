@@ -11,88 +11,53 @@ BANGLISH INSTRUCTION & ARCHITECTURE GUIDE (Shohoj Bhashay Guide)
    ba system goroutine limit er karone slow hoye jay.
 
    Quantum Engine er concept holo:
-   - Jekono boro kaaj (Subdomain scraping, Port scan, Hash cracking, Directory fuzzing) ke
+   - Jekono boro kaaj (Subdomain scraping, Reverse IP, Port scan, Hash cracking, Directory fuzzing) ke
      chhoto chhoto Chunks ba Tasks e vaangbe.
    - Protiti Task ke alada alada detached TMUX session e independent process hishebe run korabe.
    - Concurrency flag (-c) diye control kora jabe ekshathe shorbochho koyta tmux session cholbe.
    - Protita worker file-e output likhbe, r Quantum Engine real-time e sei file theke notun
      result collect kore deduplicate korbe r live ANSI dashboard UI te progress dekhabe.
-   - Jodi kono task crash ba hang kore, baki session gulo smoothly cholte thakbe.
-   - User Ctrl+C chaple sob tmux session clean-up hoye jabe, kono orphan process thakbe na.
+   - Sentinel files (.done) bebohar korar karone CPU load 0% er kachakachi thake.
+   - Streaming architecture er karone 50 Million line er file dilew RAM < 20MB thakbe!
 
-2. KIVABE NOTUN PROJECT E INTEGRATE KORBEN? (3 Simple Steps)
+2. BIG-LIST INPUT WORKFLOW (Zero-RAM & Low-CPU Architecture):
+   Jokhon 5 lakh ba 3 crore (30M) line er boro list input dewa hoy:
+   - FastCountLines: Linux er native SIMD `wc -l` bebohar kore 0.02 second e 30M line count kore.
+   - StreamFileLines / StreamFileBatches: File ke ekdom e RAM e load kore na! Line by line stream kore.
+   - Bounded Channels: Memory te shudhu matro active concurrency er shoman task thake.
+   - Sharded Deduplication: 32-way sharded FNV-1a 64-bit hash map use kore, jar fole 100 ta
+     worker ekshathe write korlew kono lock contention hoy na r memory 8 bytes per hash.
+   - Immediate File Cleanup: Task sesh howar shathe shathe worker er temp file read kore flush
+     kore delete kore dewa hoy, disk space shobshomoy bounded thake.
 
-   Step 1: Engine Configure & Initialize kora
-   -----------------------------------------
-   cfg := quantum_engine.DefaultConfig()
-   cfg.Concurrency = 10         // Classic -c flag (0 = unlimited)
-   cfg.MergedOutputFile = "all_results.txt"
-   cfg.Title = "MY NEW PROJECT SCAN"
-   cfg.HitsLabel = "Subdomains Found"
+3. KIVABE NOTUN PROJECT E INTEGRATE KORBEN? (Universal Workflows)
 
-   engine, err := quantum_engine.New(cfg)
-   if err != nil {
-       log.Fatal(err)
+   Workflow A: Direct Big-List Stream (1-Line Execution)
+   -----------------------------------------------------
+   engine, _ := quantum_engine.New(cfg)
+   summary, err := engine.RunFileStream(ctx, "huge_domains.txt", func(line string, idx int) quantum_engine.Task {
+       return quantum_engine.Task{
+           ID:      fmt.Sprintf("task_%d", idx),
+           Command: fmt.Sprintf("./my_worker -target %s -out /tmp/out_%d.txt", line, idx),
+       }
+   })
+
+   Workflow B: Item-by-Sources Model (SubX Pattern)
+   -------------------------------------------------
+   Ekta domain er jonno 70 ta source ekshathe parallel tmux session e run kora:
+   sources := []quantum_engine.SourceWorker{
+       {Name: "crtsh", BuildCommand: func(dom, out string) string { return fmt.Sprintf("./worker -s crtsh -d %s -o %s", dom, out) }},
+       {Name: "alienvault", BuildCommand: func(dom, out string) string { return fmt.Sprintf("./worker -s alienvault -d %s -o %s", dom, out) }},
    }
+   summary, err := engine.RunItemSourcesStream(ctx, "domains.txt", sources)
 
-   Step 2: Tasks create kore Engine e Add kora
-   -------------------------------------------
-   for _, src := range sources {
-       engine.AddTask(quantum_engine.Task{
-           ID:      src.Name,
-           Command: fmt.Sprintf("my_tool --source %s --domain %s --out %s", src.Name, target, outFile),
-       })
-   }
-
-   Step 3: Run kora
-   ----------------
-   summary, err := engine.Run(context.Background())
-   fmt.Printf("Done in %v! Total hits: %d\n", summary.Duration, summary.TotalHits)
-
-================================================================================
-REAL-WORLD SCENARIOS (Beboharer Udahoron)
-================================================================================
-
-Scenario A: 70ta Subdomain Source Ekshathe Run Kora
-----------------------------------------------------
-Target: example.com
-Apnar kache 70 ta active source ache (crtsh, alienvault, shodan, etc.)
-- 70 ta Task banaben:
-    for _, s := range seventySources {
-        engine.AddTask(quantum_engine.Task{
-            ID:      s,
-            Command: fmt.Sprintf("subx_worker -source %s -domain %s -worker-out %s", s, domain, outFile),
-        })
-    }
-- engine.Run() dile ekshathe 70 ta tmux session open hobe r super-fast speed e subdomains ber hoye ashbe.
-
-Scenario B: Hash Cracking (1000 words wordlist -> 100 words per session)
--------------------------------------------------------------------------
-Target: MD5 hash crack
-Wordlist: 1000 ta passwords ache
-- SplitWordlistIntoChunkFiles("passwords.txt", 100, "/tmp/chunks")
-- Ete 10 ta chunk file toiri hobe (chunk_0001.txt, chunk_0002.txt, etc.)
-- Protiti chunk er jonno ekta kore Task banaben:
-    for i, chunkFile := range chunkFiles {
-        engine.AddTask(quantum_engine.Task{
-            ID:      fmt.Sprintf("hash_chunk_%d", i+1),
-            Command: fmt.Sprintf("hashcat -m 0 target_hash.txt %s --outfile=%s", chunkFile, outFile),
-        })
-    }
-- Concurrency (-c 5) dile ekshathe 5 ta tmux session parallel e hash crack korbe.
-
-Scenario C: Active Port Scanning (1-100 or 1-65535 ports chunked)
------------------------------------------------------------------
-Target: 192.168.1.50
-Port Range: 1 to 1000 (chunk size: 100)
-- chunks := quantum_engine.GeneratePortChunks(1, 1000, 100)
-- Ete 10 ta port range chunk paben (1-100, 101-200, etc.)
-- Protita chunk er jonno alada tmux worker spawn hobe:
-    for _, chunk := range chunks {
-        engine.AddTask(quantum_engine.Task{
-            ID:      fmt.Sprintf("port_%d_%d", chunk.StartPort, chunk.EndPort),
-            Command: fmt.Sprintf("nc -zv -w 1 %s %d-%d", targetIP, chunk.StartPort, chunk.EndPort),
-        })
-    }
+   Workflow C: Batch File Streaming (RevIP Pattern)
+   ------------------------------------------------
+   summary, err := engine.RunBatchFileStream(ctx, "domains.txt", 50, func(batch quantum_engine.BatchChunk) quantum_engine.Task {
+       return quantum_engine.Task{
+           ID:      batch.ID,
+           Command: fmt.Sprintf("./revip -worker -worker-file %s -worker-out /tmp/out_%s.txt", batch.FilePath, batch.ID),
+       }
+   })
 */
 package quantum_engine

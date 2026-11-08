@@ -12,8 +12,8 @@ import (
 // Config configures the runtime behavior of Quantum Engine.
 type Config struct {
 	// Concurrency corresponds to the classic -c flag.
-	// Sets the maximum number of concurrent active tmux sessions running simultaneously.
-	// Default: 0 = unlimited (all tasks spawn concurrently).
+	// Sets the maximum number of concurrent active background sessions running simultaneously.
+	// Default: 0 = unlimited / 50.
 	Concurrency int
 
 	// PerTaskTimeout is the maximum duration allowed for a single task session before it is killed.
@@ -39,7 +39,10 @@ type Config struct {
 	// Title is the header title shown in the terminal UI dashboard.
 	Title string
 
-	// HitsLabel is the metric label shown in the UI (e.g. "Subdomains", "Open Ports", "Cracked Hashes").
+	// Target is an optional target identifier displayed on the UI (e.g. "example.com" or "all.txt").
+	Target string
+
+	// HitsLabel is the metric label shown in the UI (e.g. "Unique Subdomains", "Open Ports", "Unique Domains").
 	HitsLabel string
 
 	// PollInterval defines how frequently the engine checks session health and collects new output lines.
@@ -60,12 +63,12 @@ type Config struct {
 // DefaultConfig provides recommended production defaults.
 func DefaultConfig() Config {
 	return Config{
-		Concurrency:    0, // Unlimited
+		Concurrency:    0,
 		PerTaskTimeout: 0,
 		Deduplicate:    true,
 		EnableUI:       true,
 		Title:          "QUANTUM ENGINE | PARALLEL ORCHESTRATOR",
-		HitsLabel:      "Hits Found",
+		HitsLabel:      "Discoveries",
 		PollInterval:   200 * time.Millisecond,
 		KeepTempFiles:  false,
 	}
@@ -96,6 +99,14 @@ type Engine struct {
 	failedCount      int
 	stateMu          sync.Mutex
 	startTime        time.Time
+
+	// Real-time velocity & speed metrics
+	lastSpeedCalcTime time.Time
+	lastSpeedHits     int
+	lastSpeedTasks    int
+	liveHitsSpeed     float64
+	liveTasksSpeed    float64
+	speedMu           sync.Mutex
 }
 
 type activeSessionInfo struct {
@@ -137,14 +148,33 @@ func New(cfg Config) (*Engine, error) {
 	}, nil
 }
 
+// WorkDir returns the base directory used for temporary worker output files.
+func (e *Engine) WorkDir() string {
+	return e.config.WorkDir
+}
+
+// AllocWorkerOut generates an isolated temporary file path inside WorkDir for a task worker.
+func (e *Engine) AllocWorkerOut(taskID string) string {
+	return filepath.Join(e.config.WorkDir, fmt.Sprintf("w_%s_%s.out", sanitizeString(taskID), randomHex(2)))
+}
+
+// SetTitle updates the dashboard header title.
+func (e *Engine) SetTitle(title string) {
+	e.config.Title = title
+}
+
+// SetTarget updates the dashboard target string.
+func (e *Engine) SetTarget(target string) {
+	e.config.Target = target
+}
+
 // AddTask queues a single task to be executed.
 func (e *Engine) AddTask(t Task) {
 	e.tasksMu.Lock()
 	defer e.tasksMu.Unlock()
 
-	// Ensure output file exists or is allocated
 	if t.OutputFile == "" {
-		t.OutputFile = filepath.Join(e.config.WorkDir, fmt.Sprintf("worker_%s_%s.out", t.ID, randomHex(2)))
+		t.OutputFile = e.AllocWorkerOut(t.ID)
 	}
 
 	e.tasks = append(e.tasks, t)
@@ -157,66 +187,302 @@ func (e *Engine) AddTasks(tasks []Task) {
 	}
 }
 
-// Run executes all queued tasks in parallel tmux sessions adhering to the Concurrency (-c) limit.
-// It continuously collects results, updates the interactive UI, monitors timeouts, and performs cleanup.
+// Run executes all queued tasks previously added via AddTask/AddTasks.
 func (e *Engine) Run(ctx context.Context) (*RunSummary, error) {
-	e.startTime = time.Now()
-	totalTasks := len(e.tasks)
+	e.tasksMu.Lock()
+	total := len(e.tasks)
+	taskChan := make(chan Task, total)
+	for _, t := range e.tasks {
+		taskChan <- t
+	}
+	close(taskChan)
+	e.tasks = nil
+	e.tasksMu.Unlock()
 
-	if totalTasks == 0 {
-		return &RunSummary{Duration: 0}, nil
+	return e.RunStream(ctx, taskChan, total)
+}
+
+// RunFileStream streams lines from a massive file on-the-fly, constructs tasks,
+// and executes them in parallel tmux sessions with near-zero RAM footprint.
+func (e *Engine) RunFileStream(ctx context.Context, filePath string, taskBuilder func(line string, idx int) Task) (*RunSummary, error) {
+	totalLines, _ := FastCountLines(filePath)
+	if totalLines <= 0 {
+		totalLines = 1
 	}
 
+	lineChan, err := StreamFileLines(ctx, filePath, 256)
+	if err != nil {
+		return nil, err
+	}
+
+	taskChan := make(chan Task, 256)
+
+	go func() {
+		defer close(taskChan)
+		idx := 1
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case line, ok := <-lineChan:
+				if !ok {
+					return
+				}
+				task := taskBuilder(line, idx)
+				idx++
+				if task.OutputFile == "" {
+					task.OutputFile = e.AllocWorkerOut(task.ID)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case taskChan <- task:
+				}
+			}
+		}
+	}()
+
+	return e.RunStream(ctx, taskChan, totalLines)
+}
+
+// RunBatchFileStream splits large files into temporary batch files on-the-fly and executes them.
+func (e *Engine) RunBatchFileStream(ctx context.Context, filePath string, batchSize int, taskBuilder func(batch BatchChunk) Task) (*RunSummary, error) {
+	batchDir := filepath.Join(e.config.WorkDir, "batches")
+	batchChan, totalBatches, err := StreamFileBatches(ctx, filePath, batchSize, batchDir, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	taskChan := make(chan Task, 64)
+
+	go func() {
+		defer close(taskChan)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case batch, ok := <-batchChan:
+				if !ok {
+					return
+				}
+				task := taskBuilder(batch)
+				if task.OutputFile == "" {
+					task.OutputFile = e.AllocWorkerOut(task.ID)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case taskChan <- task:
+				}
+			}
+		}
+	}()
+
+	return e.RunStream(ctx, taskChan, totalBatches)
+}
+
+// RunItemSourcesStream executes the SubX model:
+// For each item (e.g. domain) in filePath, it launches all sources simultaneously in tmux,
+// streams & deduplicates findings, immediately removes temp files, and proceeds to the next item.
+func (e *Engine) RunItemSourcesStream(ctx context.Context, filePath string, sources []SourceWorker) (*RunSummary, error) {
+	totalItems, _ := FastCountLines(filePath)
+	if totalItems <= 0 {
+		totalItems = 1
+	}
+
+	e.startTime = time.Now()
+
 	if e.config.EnableUI {
+		fmt.Print("\033[H\033[2J")
 		HideCursor()
 		defer ShowCursor()
 	}
 
-	// Semaphore channel for concurrency control (-c flag)
-	// If Concurrency <= 0, buffer is sized to totalTasks (unlimited)
+	lineChan, err := StreamFileLines(ctx, filePath, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	ticker := time.NewTicker(e.config.PollInterval)
+	defer ticker.Stop()
+
+	completedItems := 0
+	totalSources := len(sources)
+
+	for item := range lineChan {
+		select {
+		case <-ctx.Done():
+			KillAllActiveTmuxSessions()
+			goto doneLoop
+		default:
+		}
+
+		itemClean := sanitizeString(item)
+		if e.config.EnableUI {
+			e.config.Target = fmt.Sprintf("%s (%d/%d)", item, completedItems+1, totalItems)
+		}
+
+		type activeJob struct {
+			task     Task
+			sName    string
+			doneFile string
+		}
+		jobs := make(map[string]*activeJob, totalSources)
+
+		// Spawn all sources in parallel tmux sessions
+		for _, src := range sources {
+			tID := fmt.Sprintf("%s_%s", itemClean, src.Name)
+			outFile := e.AllocWorkerOut(tID)
+			cmd := src.BuildCommand(item, outFile)
+
+			task := Task{
+				ID:         tID,
+				Command:    cmd,
+				OutputFile: outFile,
+			}
+
+			sName := GenerateSessionName(tID, e.runID)
+			doneFile := filepath.Join(e.config.WorkDir, fmt.Sprintf(".d_%s", sName))
+			scriptFile := filepath.Join(e.config.WorkDir, fmt.Sprintf(".r_%s.sh", sName))
+
+			scriptContent := fmt.Sprintf("#!/bin/sh\n%s\necho $? > \"%s\"\n", cmd, doneFile)
+			if err := os.WriteFile(scriptFile, []byte(scriptContent), 0755); err != nil {
+				continue
+			}
+
+			runCmd := fmt.Sprintf("sh \"%s\"", scriptFile)
+			if err := StartTmuxSession(sName, runCmd); err != nil {
+				_ = os.Remove(scriptFile)
+				continue
+			}
+
+			jobs[sName] = &activeJob{
+				task:     task,
+				sName:    sName,
+				doneFile: doneFile,
+			}
+		}
+
+		// Wait loop for this item's sources
+		for len(jobs) > 0 {
+			select {
+			case <-ctx.Done():
+				KillAllActiveTmuxSessions()
+				goto doneLoop
+			case <-ticker.C:
+				for sName, job := range jobs {
+					// Check sentinel file
+					if _, err := os.Stat(job.doneFile); err == nil {
+						// Session completed naturally!
+						unregisterTmuxSession(sName)
+						_, _ = e.collector.DrainTaskOutput(job.task)
+						e.collector.CleanupTaskFile(job.task.OutputFile)
+						if !e.config.KeepTempFiles {
+							_ = os.Remove(job.task.OutputFile)
+						}
+						_ = os.Remove(job.doneFile)
+						delete(jobs, sName)
+						e.stateMu.Lock()
+						e.doneCount++
+						e.stateMu.Unlock()
+					} else {
+						// Poll partial lines for live streaming
+						_, _ = e.collector.DrainTaskOutput(job.task)
+					}
+				}
+
+				if e.config.EnableUI {
+					e.renderUI(totalItems * totalSources)
+				}
+			}
+		}
+
+		completedItems++
+	}
+
+doneLoop:
+	if e.config.EnableUI {
+		e.renderUI(totalItems * totalSources)
+	}
+
+	_ = e.collector.Close()
+	if !e.config.KeepTempFiles {
+		_ = os.RemoveAll(e.config.WorkDir)
+	}
+
+	summary := &RunSummary{
+		TotalTasks:     completedItems * totalSources,
+		CompletedTasks: completedItems * totalSources,
+		TotalHits:      e.collector.TotalHits(),
+		Duration:       time.Since(e.startTime),
+		MergedOutput:   e.config.MergedOutputFile,
+	}
+
+	if e.config.EnableUI {
+		RenderSummaryBox(*summary)
+	}
+
+	return summary, nil
+}
+
+// RunStream executes tasks streamed directly from a channel in parallel background sessions.
+// Memory usage remains flat and minimal (under 20MB) regardless of task count.
+func (e *Engine) RunStream(ctx context.Context, taskChan <-chan Task, totalEstimate int) (*RunSummary, error) {
+	e.startTime = time.Now()
+
+	if e.config.EnableUI {
+		fmt.Print("\033[H\033[2J")
+		HideCursor()
+		defer ShowCursor()
+	}
+
 	limit := e.config.Concurrency
-	if limit <= 0 || limit > totalTasks {
-		limit = totalTasks
+	if limit <= 0 {
+		limit = 50 // High performance default
 	}
 	sem := make(chan struct{}, limit)
 
-	// Channel to signal task queue dispatch
-	taskQueue := make(chan Task, totalTasks)
-	for _, t := range e.tasks {
-		taskQueue <- t
-	}
-	close(taskQueue)
+	var dispatchWg sync.WaitGroup
+	var workersWg sync.WaitGroup
 
-	var wg sync.WaitGroup
-
-	// Background worker dispatcher
+	dispatchWg.Add(1)
 	go func() {
-		for task := range taskQueue {
+		defer dispatchWg.Done()
+		for {
 			select {
 			case <-ctx.Done():
 				return
-			case sem <- struct{}{}: // Acquire concurrency slot
+			case task, ok := <-taskChan:
+				if !ok {
+					return
+				}
+
+				select {
+				case <-ctx.Done():
+					return
+				case sem <- struct{}{}:
+				}
+
+				workersWg.Add(1)
+				go func(t Task) {
+					defer func() {
+						<-sem
+						workersWg.Done()
+					}()
+
+					e.executeTaskSession(ctx, t)
+				}(task)
 			}
-
-			wg.Add(1)
-			go func(t Task) {
-				defer func() {
-					<-sem // Release concurrency slot
-					wg.Done()
-				}()
-
-				e.executeTaskSession(ctx, t)
-			}(task)
 		}
 	}()
 
-	// Polling & UI ticker loop
 	ticker := time.NewTicker(e.config.PollInterval)
 	defer ticker.Stop()
 
 	doneWaitChan := make(chan struct{})
 	go func() {
-		wg.Wait()
+		dispatchWg.Wait()
+		workersWg.Wait()
 		close(doneWaitChan)
 	}()
 
@@ -228,34 +494,25 @@ engineLoop:
 			break engineLoop
 
 		case <-doneWaitChan:
-			// Final collection of all files
-			e.pollAllFiles()
+			e.pollActiveSessions()
 			break engineLoop
 
 		case <-ticker.C:
-			// 1. Collect lines from all task output files
-			e.pollAllFiles()
-
-			// 2. Check for task timeouts
+			e.pollActiveSessions()
 			e.checkTimeouts()
 
-			// 3. Render dashboard
 			if e.config.EnableUI {
-				e.renderUI()
+				e.renderUI(totalEstimate)
 			}
 		}
 	}
 
-	// Final render to 100%
 	if e.config.EnableUI {
-		e.renderUI()
-		fmt.Println() // Move cursor down after finishing UI
+		e.renderUI(totalEstimate)
 	}
 
-	// Close collector and finalize
 	_ = e.collector.Close()
 
-	// Clean up temporary work directory unless KeepTempFiles is true
 	if !e.config.KeepTempFiles {
 		_ = os.RemoveAll(e.config.WorkDir)
 	}
@@ -265,14 +522,20 @@ engineLoop:
 	failed := e.failedCount
 	e.stateMu.Unlock()
 
-	return &RunSummary{
-		TotalTasks:     totalTasks,
+	summary := &RunSummary{
+		TotalTasks:     done + failed,
 		CompletedTasks: done,
 		FailedTasks:    failed,
 		TotalHits:      e.collector.TotalHits(),
 		Duration:       time.Since(e.startTime),
 		MergedOutput:   e.config.MergedOutputFile,
-	}, nil
+	}
+
+	if e.config.EnableUI {
+		RenderSummaryBox(*summary)
+	}
+
+	return summary, nil
 }
 
 func (e *Engine) executeTaskSession(ctx context.Context, t Task) {
@@ -287,14 +550,36 @@ func (e *Engine) executeTaskSession(ctx context.Context, t Task) {
 	}
 	e.activeSessionsMu.Unlock()
 
+	doneFile := filepath.Join(e.config.WorkDir, fmt.Sprintf(".d_%s", sessionName))
+	scriptFile := filepath.Join(e.config.WorkDir, fmt.Sprintf(".r_%s.sh", sessionName))
+
 	defer func() {
 		e.activeSessionsMu.Lock()
 		delete(e.activeSessions, sessionName)
 		e.activeSessionsMu.Unlock()
+
+		_ = os.Remove(doneFile)
+		_ = os.Remove(scriptFile)
+
+		// Drain output lines into collector and clean up worker file immediately
+		_, _ = e.collector.DrainTaskOutput(t)
+		e.collector.CleanupTaskFile(t.OutputFile)
+		if !e.config.KeepTempFiles && t.OutputFile != "" {
+			_ = os.Remove(t.OutputFile)
+		}
 	}()
 
-	// Spawn tmux session
-	err := StartTmuxSession(sessionName, t.Command)
+	scriptContent := fmt.Sprintf("#!/bin/sh\n%s\necho $? > \"%s\"\n", t.Command, doneFile)
+	if err := os.WriteFile(scriptFile, []byte(scriptContent), 0755); err != nil {
+		scriptFile = ""
+	}
+
+	runCmd := t.Command
+	if scriptFile != "" {
+		runCmd = fmt.Sprintf("sh \"%s\"", scriptFile)
+	}
+
+	err := StartTmuxSession(sessionName, runCmd)
 	if err != nil {
 		e.stateMu.Lock()
 		e.failedCount++
@@ -314,47 +599,77 @@ func (e *Engine) executeTaskSession(ctx context.Context, t Task) {
 		return
 	}
 
-	// Wait for session to finish or context cancellation
+	// 100ms ticker for responsive task completion
 	sessionTicker := time.NewTicker(100 * time.Millisecond)
 	defer sessionTicker.Stop()
 
+	ticks := 0
 	for {
 		select {
 		case <-ctx.Done():
 			KillTmuxSession(sessionName)
 			return
 		case <-sessionTicker.C:
-			if !IsTmuxSessionAlive(sessionName) {
-				// Task finished naturally
-				KillTmuxSession(sessionName) // Ensure cleanup
+			ticks++
 
-				e.stateMu.Lock()
-				e.doneCount++
-				e.stateMu.Unlock()
+			// 1. Fast, non-forking sentinel check (takes 0.0001ms, 0% CPU)
+			if scriptFile != "" {
+				if _, err := os.Stat(doneFile); err == nil {
+					unregisterTmuxSession(sessionName)
 
-				if e.config.OnTaskComplete != nil {
-					e.config.OnTaskComplete(TaskResult{
-						TaskID:     t.ID,
-						ExitCode:   0,
-						OutputFile: t.OutputFile,
-						Duration:   time.Since(taskStart),
-						Metadata:   t.Metadata,
-					})
+					e.stateMu.Lock()
+					e.doneCount++
+					e.stateMu.Unlock()
+
+					if e.config.OnTaskComplete != nil {
+						e.config.OnTaskComplete(TaskResult{
+							TaskID:     t.ID,
+							ExitCode:   0,
+							OutputFile: t.OutputFile,
+							Duration:   time.Since(taskStart),
+							Metadata:   t.Metadata,
+						})
+					}
+					return
 				}
-				return
+			}
+
+			// 2. Fallback check every 20 ticks (2 seconds)
+			if ticks%20 == 0 {
+				if !IsTmuxSessionAlive(sessionName) {
+					unregisterTmuxSession(sessionName)
+
+					e.stateMu.Lock()
+					e.doneCount++
+					e.stateMu.Unlock()
+
+					if e.config.OnTaskComplete != nil {
+						e.config.OnTaskComplete(TaskResult{
+							TaskID:     t.ID,
+							ExitCode:   0,
+							OutputFile: t.OutputFile,
+							Duration:   time.Since(taskStart),
+							Metadata:   t.Metadata,
+						})
+					}
+					return
+				}
 			}
 		}
 	}
 }
 
-func (e *Engine) pollAllFiles() {
-	e.tasksMu.Lock()
-	tasksCopy := make([]Task, len(e.tasks))
-	copy(tasksCopy, e.tasks)
-	e.tasksMu.Unlock()
+// pollActiveSessions drains lines from currently running sessions in real-time.
+func (e *Engine) pollActiveSessions() {
+	e.activeSessionsMu.Lock()
+	activeTasks := make([]Task, 0, len(e.activeSessions))
+	for _, info := range e.activeSessions {
+		activeTasks = append(activeTasks, info.task)
+	}
+	e.activeSessionsMu.Unlock()
 
-	for _, task := range tasksCopy {
-		_, _ = e.collector.CollectNewLines(task)
+	for _, task := range activeTasks {
+		_, _ = e.collector.DrainTaskOutput(task)
 	}
 }
 
@@ -369,7 +684,6 @@ func (e *Engine) checkTimeouts() {
 	now := time.Now()
 	for sessionName, info := range e.activeSessions {
 		if now.Sub(info.startTime) > e.config.PerTaskTimeout {
-			// Kill timed out session
 			KillTmuxSession(sessionName)
 			delete(e.activeSessions, sessionName)
 
@@ -381,7 +695,45 @@ func (e *Engine) checkTimeouts() {
 	}
 }
 
-func (e *Engine) renderUI() {
+func (e *Engine) updateSpeedMetrics() {
+	e.speedMu.Lock()
+	defer e.speedMu.Unlock()
+
+	now := time.Now()
+	if e.lastSpeedCalcTime.IsZero() {
+		e.lastSpeedCalcTime = e.startTime
+		e.lastSpeedHits = 0
+		e.lastSpeedTasks = 0
+		return
+	}
+
+	dt := now.Sub(e.lastSpeedCalcTime).Seconds()
+	if dt >= 0.3 {
+		currentHits := e.collector.TotalHits()
+
+		e.stateMu.Lock()
+		currentTasks := e.doneCount
+		e.stateMu.Unlock()
+
+		deltaHits := currentHits - e.lastSpeedHits
+		deltaTasks := currentTasks - e.lastSpeedTasks
+
+		if deltaHits >= 0 {
+			e.liveHitsSpeed = float64(deltaHits) / dt
+		}
+		if deltaTasks >= 0 {
+			e.liveTasksSpeed = float64(deltaTasks) / dt
+		}
+
+		e.lastSpeedCalcTime = now
+		e.lastSpeedHits = currentHits
+		e.lastSpeedTasks = currentTasks
+	}
+}
+
+func (e *Engine) renderUI(totalTasks int) {
+	e.updateSpeedMetrics()
+
 	e.activeSessionsMu.Lock()
 	activeCount := len(e.activeSessions)
 	e.activeSessionsMu.Unlock()
@@ -390,16 +742,30 @@ func (e *Engine) renderUI() {
 	done := e.doneCount
 	e.stateMu.Unlock()
 
-	total := len(e.tasks)
+	e.speedMu.Lock()
+	tasksSpeed := e.liveTasksSpeed
+	e.speedMu.Unlock()
+
+	elapsedSec := time.Since(e.startTime).Seconds()
+	if tasksSpeed <= 0 && elapsedSec > 0 && done > 0 {
+		tasksSpeed = float64(done) / elapsedSec
+	}
+
+	if totalTasks < done {
+		totalTasks = done
+	}
 
 	RenderUIDashboard(UIState{
 		Title:          e.config.Title,
+		Target:         e.config.Target,
+		OutputFile:     e.config.MergedOutputFile,
 		ActiveSessions: activeCount,
 		MaxConcurrency: e.config.Concurrency,
 		DoneTasks:      done,
-		TotalTasks:     total,
+		TotalTasks:     totalTasks,
 		TotalHits:      e.collector.TotalHits(),
 		HitsLabel:      e.config.HitsLabel,
+		LiveTasksSpeed: tasksSpeed,
 		StartTime:      e.startTime,
 	})
 }

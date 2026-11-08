@@ -32,15 +32,20 @@ func CheckTmuxInstalled() error {
 	return nil
 }
 
-// initSignalHandler sets up a graceful shutdown trap for SIGINT and SIGTERM.
+// IsTmuxAvailable returns true if tmux is present in $PATH.
+func IsTmuxAvailable() bool {
+	return CheckTmuxInstalled() == nil
+}
+
+// InitSignalHandler sets up a graceful shutdown trap for SIGINT and SIGTERM.
 // When triggered, it forcefully kills all tracked tmux sessions before exiting.
-func initSignalHandler() {
+func InitSignalHandler() {
 	signalHandlerOnce.Do(func() {
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
 			<-sigChan
-			// Kill all active sessions instantly
+			ShowCursor()
 			KillAllActiveTmuxSessions()
 			os.Exit(130)
 		}()
@@ -80,13 +85,10 @@ func randomHex(n int) string {
 
 // StartTmuxSession spawns a new detached tmux session running the specified shell command.
 func StartTmuxSession(sessionName string, command string) error {
-	initSignalHandler()
+	InitSignalHandler()
 
-	// Register session before spawning
 	registerTmuxSession(sessionName)
 
-	// Command execution inside tmux
-	// Using sh -c to ensure complex pipes, redirects, and environment variables are properly evaluated
 	cmd := exec.Command("tmux", "new-session", "-d", "-s", sessionName, command)
 	if err := cmd.Run(); err != nil {
 		unregisterTmuxSession(sessionName)

@@ -2,23 +2,28 @@ package quantum_engine
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ANSI color and style formatting constants
 const (
-	ansiReset   = "\033[0m"
-	ansiBold    = "\033[1m"
-	ansiDim     = "\033[2m"
-	ansiRed     = "\033[31m"
-	ansiGreen   = "\033[32m"
-	ansiYellow  = "\033[33m"
-	ansiBlue    = "\033[34m"
-	ansiMagenta = "\033[35m"
-	ansiCyan    = "\033[36m"
-	ansiWhite   = "\033[37m"
-	ansiGray    = "\033[90m"
+	ansiReset       = "\033[0m"
+	ansiBold        = "\033[1m"
+	ansiDim         = "\033[2m"
+	ansiRed         = "\033[31m"
+	ansiGreen       = "\033[32m"
+	ansiYellow      = "\033[33m"
+	ansiBlue        = "\033[34m"
+	ansiMagenta     = "\033[35m"
+	ansiCyan        = "\033[36m"
+	ansiWhite       = "\033[37m"
+	ansiGray        = "\033[90m"
+	ansiBrightGreen = "\033[92m"
+	ansiBrightCyan  = "\033[96m"
 
 	// Professional UTF-8 box drawing characters
 	boxHLine    = "─"
@@ -32,28 +37,29 @@ const (
 
 	// Progress bar blocks
 	progFull  = "█"
-	progThree = "▉"
-	progTwo   = "▊"
-	progOne   = "▋"
 	progEmpty = "░"
 )
+
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 
 // UIState encapsulates the real-time metrics displayed on the dashboard.
 type UIState struct {
 	Title          string
+	Target         string
+	OutputFile     string
 	ActiveSessions int
 	MaxConcurrency int
 	DoneTasks      int
 	TotalTasks     int
 	TotalHits      int
 	HitsLabel      string
+	LiveTasksSpeed float64
 	StartTime      time.Time
 }
 
-// RenderUIDashboard prints an interactive dashboard to stdout.
+// RenderUIDashboard prints a lightweight, flicker-free, pixel-perfect interactive dashboard.
 func RenderUIDashboard(state UIState) {
-	// Hide cursor and clear screen / move home
-	fmt.Print("\033[H\033[2J")
+	fmt.Print("\033[H")
 
 	elapsed := time.Since(state.StartTime).Round(time.Second)
 	totalTasks := state.TotalTasks
@@ -66,13 +72,6 @@ func RenderUIDashboard(state UIState) {
 		percent = 100
 	}
 
-	// Calculate speed
-	secs := time.Since(state.StartTime).Seconds()
-	speed := 0.0
-	if secs > 0 {
-		speed = float64(state.DoneTasks) / secs
-	}
-
 	boxWidth := 68
 	title := state.Title
 	if title == "" {
@@ -80,90 +79,161 @@ func RenderUIDashboard(state UIState) {
 	}
 
 	// 1. Top border
-	fmt.Printf("%s%s%s%s%s\n", ansiCyan, boxTLCorner, strings.Repeat(boxHLine, boxWidth), boxTRCorner, ansiReset)
+	fmt.Printf("\033[2K%s%s%s%s%s\n", ansiCyan, boxTLCorner, strings.Repeat(boxHLine, boxWidth-2), boxTRCorner, ansiReset)
 
-	// 2. Title bar
-	fmt.Printf("%s%s%s %s%-*s%s %s%s\n",
-		ansiCyan, boxVLine, ansiReset,
-		ansiBold+ansiCyan, boxWidth-2, title, ansiReset,
-		ansiCyan, boxVLine+ansiReset)
+	// 2. Centered Title bar
+	centeredTitle := centerString(title, boxWidth-4)
+	printBoxRow(fmt.Sprintf("%s%s%s", ansiBold+ansiWhite, centeredTitle, ansiReset), boxWidth)
 
 	// 3. Separator
-	fmt.Printf("%s%s%s%s%s\n", ansiCyan, boxLCross, strings.Repeat(boxHLine, boxWidth), boxRCross, ansiReset)
+	fmt.Printf("\033[2K%s%s%s%s%s\n", ansiCyan, boxLCross, strings.Repeat(boxHLine, boxWidth-2), boxRCross, ansiReset)
 
-	// 4. Progress bar line
-	barWidth := 34
+	// 4. Target row (if set)
+	if state.Target != "" {
+		targetStr := state.Target
+		if visibleRuneLen(targetStr) > 44 {
+			targetStr = targetStr[:41] + "..."
+		}
+		printAlignedRow("Target", targetStr, boxWidth)
+	}
+
+	// 5. Output row (if set)
+	if state.OutputFile != "" {
+		outStr := state.OutputFile
+		if visibleRuneLen(outStr) > 44 {
+			outStr = "..." + outStr[len(outStr)-41:]
+		}
+		printAlignedRow("Output", outStr, boxWidth)
+	}
+
+	// 6. Quantum / Active Sessions row
+	concStr := "Unlimited"
+	if state.MaxConcurrency > 0 {
+		concStr = formatComma(state.MaxConcurrency)
+	}
+	quantumText := fmt.Sprintf("%s%d Active%s (Max: %s%s%s)  │  Done: %s%s / %s%s",
+		ansiBold+ansiGreen, state.ActiveSessions, ansiReset,
+		ansiCyan, concStr, ansiReset,
+		ansiBold+ansiWhite, formatComma(state.DoneTasks), formatComma(state.TotalTasks), ansiReset)
+	printAlignedRow("Quantum", quantumText, boxWidth)
+
+	// 7. Discoveries / Hits row
+	hitsLabel := state.HitsLabel
+	if hitsLabel == "" {
+		hitsLabel = "Discoveries"
+	}
+	speedTasksStr := fmt.Sprintf("%.1f tasks/s", state.LiveTasksSpeed)
+	hitsText := fmt.Sprintf("%s%s%s  │  Speed: %s%s%s",
+		ansiBold+ansiBrightGreen, formatComma(state.TotalHits), ansiReset,
+		ansiYellow, speedTasksStr, ansiReset)
+	printAlignedRow(hitsLabel, hitsText, boxWidth)
+
+	// 8. Progress bar row
+	barWidth := 30
 	filledChars := (percent * barWidth) / 100
 	emptyChars := barWidth - filledChars
+	if filledChars < 0 {
+		filledChars = 0
+	}
 	if emptyChars < 0 {
 		emptyChars = 0
 	}
-
-	progressBar := fmt.Sprintf("%s%s%s%s",
+	progressBar := fmt.Sprintf("[%s%s%s%s] %s%3d%%%s",
 		ansiGreen, strings.Repeat(progFull, filledChars),
-		ansiGray, strings.Repeat(progEmpty, emptyChars))
+		ansiGray, strings.Repeat(progEmpty, emptyChars),
+		ansiBold+ansiYellow, percent, ansiReset)
+	printAlignedRow("Progress", progressBar, boxWidth)
 
-	progressLine := fmt.Sprintf("Progress: [%s%s] %s%3d%%%s",
-		progressBar, ansiReset, ansiBold+ansiYellow, percent, ansiReset)
-	printBoxRow(progressLine, boxWidth)
+	// 9. Bottom border
+	fmt.Printf("\033[2K%s%s%s%s%s\n", ansiCyan, boxBLCorner, strings.Repeat(boxHLine, boxWidth-2), boxBRCorner, ansiReset)
 
-	// 5. Concurrency & Active Sessions line
-	concStr := "Unlimited"
-	if state.MaxConcurrency > 0 {
-		concStr = fmt.Sprintf("%d", state.MaxConcurrency)
+	// 10. Elapsed time indicator centered below box
+	timeStr := fmt.Sprintf("⏱ Running: %s", formatDuration(elapsed))
+	fmt.Printf("\033[2K%s%s%s\n", ansiGray, centerString(timeStr, boxWidth), ansiReset)
+}
+
+// RenderSummaryBox renders the final scan completion box matching SubX and Quantum standards.
+func RenderSummaryBox(summary RunSummary) {
+	fmt.Print("\n")
+	fmt.Printf("%s╔══════════════════════════════════════════════════════════╗%s\n", ansiBrightGreen, ansiReset)
+	fmt.Printf("%s║           Quantum Parallel Scan Complete                 ║%s\n", ansiBrightGreen, ansiReset)
+	fmt.Printf("%s╠══════════════════════════════════════════════════════════╣%s\n", ansiBrightGreen, ansiReset)
+	fmt.Printf("%s║  Total Tasks Processed:   %-30s ║%s\n", ansiBrightGreen, formatComma(summary.CompletedTasks), ansiReset)
+	fmt.Printf("%s║  Total Unique Discoveries: %-30s ║%s\n", ansiBrightGreen, formatComma(summary.TotalHits), ansiReset)
+	fmt.Printf("%s║  Time Elapsed:            %-30s ║%s\n", ansiBrightGreen, summary.Duration.Round(time.Second), ansiReset)
+	if summary.MergedOutput != "" {
+		fmt.Printf("%s║  Results saved to:        %-30s ║%s\n", ansiBrightGreen, summary.MergedOutput, ansiReset)
 	}
-	sessionsLine := fmt.Sprintf("Active Sessions: %s%d%s (Max: %s%s%s)  │  Workers Done: %s%d/%d%s",
-		ansiBold+ansiGreen, state.ActiveSessions, ansiReset,
-		ansiCyan, concStr, ansiReset,
-		ansiBold+ansiWhite, state.DoneTasks, state.TotalTasks, ansiReset)
-	printBoxRow(sessionsLine, boxWidth)
-
-	// 6. Hits & Speed line
-	hitsLabel := state.HitsLabel
-	if hitsLabel == "" {
-		hitsLabel = "Hits Found"
-	}
-	hitsLine := fmt.Sprintf("%s: %s%d%s  │  Speed: %s%.1f tasks/s%s  │  Time: %s%s%s",
-		hitsLabel,
-		ansiBold+ansiMagenta, state.TotalHits, ansiReset,
-		ansiYellow, speed, ansiReset,
-		ansiCyan, elapsed, ansiReset)
-	printBoxRow(hitsLine, boxWidth)
-
-	// 7. Bottom border
-	fmt.Printf("%s%s%s%s%s\n", ansiCyan, boxBLCorner, strings.Repeat(boxHLine, boxWidth), boxBRCorner, ansiReset)
+	fmt.Printf("%s╚══════════════════════════════════════════════════════════╝%s\n", ansiBrightGreen, ansiReset)
 }
 
 func printBoxRow(contentWithAnsi string, boxWidth int) {
-	visibleLen := stripAnsiLen(contentWithAnsi)
-	padding := boxWidth - 2 - visibleLen
+	visLen := visibleRuneLen(contentWithAnsi)
+	padding := boxWidth - 4 - visLen
 	if padding < 0 {
 		padding = 0
 	}
-	fmt.Printf("%s%s%s %s%s %s%s\n",
+	fmt.Printf("\033[2K%s%s%s %s%s %s%s\n",
 		ansiCyan, boxVLine, ansiReset,
 		contentWithAnsi,
 		strings.Repeat(" ", padding),
 		ansiCyan, boxVLine+ansiReset)
 }
 
-func stripAnsiLen(s string) int {
-	inEscape := false
-	length := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\033' {
-			inEscape = true
-			continue
-		}
-		if inEscape {
-			if s[i] == 'm' {
-				inEscape = false
-			}
-			continue
-		}
-		length++
+func printAlignedRow(label, value string, boxWidth int) {
+	labelText := fmt.Sprintf("%-14s", label)
+	content := fmt.Sprintf("%s : %s", labelText, value)
+
+	visLen := visibleRuneLen(content)
+	padding := boxWidth - 4 - visLen
+	if padding < 0 {
+		padding = 0
 	}
-	return length
+
+	fmt.Printf("\033[2K%s%s%s %s%s %s%s\n",
+		ansiCyan, boxVLine, ansiReset,
+		content,
+		strings.Repeat(" ", padding),
+		ansiCyan, boxVLine+ansiReset)
+}
+
+func centerString(s string, width int) string {
+	visLen := visibleRuneLen(s)
+	if visLen >= width {
+		return s
+	}
+	leftPad := (width - visLen) / 2
+	rightPad := width - visLen - leftPad
+	return strings.Repeat(" ", leftPad) + s + strings.Repeat(" ", rightPad)
+}
+
+func visibleRuneLen(s string) int {
+	clean := ansiRegex.ReplaceAllString(s, "")
+	return utf8.RuneCountInString(clean)
+}
+
+func formatComma(n int) string {
+	in := strconv.Itoa(n)
+	var out []byte
+	l := len(in)
+	for i := 0; i < l; i++ {
+		if i > 0 && (l-i)%3 == 0 {
+			out = append(out, ',')
+		}
+		out = append(out, in[i])
+	}
+	return string(out)
+}
+
+func formatDuration(d time.Duration) string {
+	totalSecs := int(d.Seconds())
+	hours := totalSecs / 3600
+	mins := (totalSecs % 3600) / 60
+	secs := totalSecs % 60
+	if hours > 0 {
+		return fmt.Sprintf("%02dh:%02dm:%02ds", hours, mins, secs)
+	}
+	return fmt.Sprintf("%02dm:%02ds", mins, secs)
 }
 
 // ShowCursor restores terminal cursor visibility.
